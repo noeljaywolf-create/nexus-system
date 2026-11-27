@@ -16,8 +16,23 @@ def configuration(mode='external'):
     prefix='NEXUS_LOCAL_AI_' if mode=='local' else 'NEXUS_AI_'
     endpoint=os.environ.get(prefix+'ENDPOINT','')
     model=os.environ.get(prefix+'MODEL','')
-    parsed=urlsplit(endpoint)
-    return {'configured':bool(endpoint and model),'destination':parsed.hostname or '', 'model':model,
+    valid=False;destination=''
+    try:
+        parsed=urlsplit(endpoint)
+        hostname=parsed.hostname
+        port=parsed.port  # Validate malformed/non-numeric/out-of-range ports too.
+        loopback=hostname in ('localhost','127.0.0.1','::1')
+        valid=bool(endpoint and model.strip() and hostname
+                   and not any(c.isspace() or ord(c)<32 for c in endpoint)
+                   and not (parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment)
+                   and (parsed.scheme=='https' or (parsed.scheme=='http' and loopback))
+                   and (mode!='local' or loopback))
+        if valid:destination=hostname
+    except ValueError:
+        pass
+    # Invalid settings never appear in public status; even credentials embedded in
+    # a malformed URL must not leak through a destination or error string.
+    return {'configured':valid,'destination':destination, 'model':model if valid else '',
             'endpoint':endpoint,'key':os.environ.get(prefix+'API_KEY','')}
 
 def status():

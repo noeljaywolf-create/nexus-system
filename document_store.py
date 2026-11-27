@@ -4,9 +4,7 @@ import binascii
 import hashlib
 import io
 import json
-import os
-import subprocess
-import tempfile
+from upload_scanner import scan_upload, ScanError
 from pathlib import PurePath
 import uuid
 import zipfile
@@ -18,21 +16,6 @@ PREVIEWABLE={'application/pdf','image/png','image/jpeg','text/plain','text/csv',
 
 def timestamp():return datetime.now(timezone.utc).isoformat(timespec='microseconds')
 def new_id():return uuid.uuid4().hex
-
-def scan_upload(content, filename):
-    cmd=os.environ.get('NEXUS_UPLOAD_SCAN_CMD','').strip()
-    if not cmd: return
-    suffix=PurePath(filename).suffix
-    fd,path=tempfile.mkstemp(suffix=suffix)
-    try:
-        with os.fdopen(fd,'wb') as f: f.write(content)
-        rendered=cmd.replace('{file}', path)
-        proc=subprocess.run(rendered, shell=True, capture_output=True, text=True, timeout=int(os.environ.get('NEXUS_UPLOAD_SCAN_TIMEOUT','20')))
-        if proc.returncode!=0:
-            raise ValueError('Upload blocked by security scan')
-    finally:
-        try: os.remove(path)
-        except Exception: pass
 
 class DocumentStore:
     def __init__(self,service,require,text,error):
@@ -101,8 +84,6 @@ class DocumentStore:
 
     def upload(self,data,document_id=None):
         self.s.write();filename,mime,content=self.parse_file(data);created=timestamp()
-        try: scan_upload(content, filename)
-        except ValueError as exc: raise self.error(400,str(exc))
         if document_id:
             doc=self.authorize(document_id)
             self.require(self.s.role in ('admin','manager') or doc['created_by']==self.s.user,'Only the document owner or a manager may upload a version',403)
@@ -117,6 +98,11 @@ class DocumentStore:
                 self.require(not linked_project or not project_id or linked_project==project_id,'The linked record belongs to a different project')
                 project_id=linked_project or project_id
             else:self.require(not linked_id,'Choose a linked record type')
+        # Keep the transaction/authorization snapshot: no commit before scanning.
+        # Scanner execution and cleanup waits are bounded by upload_scanner.
+        try: scan_upload(content, filename)
+        except ScanError as exc: raise self.error(exc.status,str(exc)) from None
+        if not document_id:
             title=self.text(data,'title',False,200) or PurePath(filename).stem
             body=self.text(data,'body',False,100000)
             if not body and mime in ('text/plain','text/csv','text/markdown'):body=content.decode('utf-8-sig')[:100000]

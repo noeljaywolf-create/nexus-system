@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import server
+from migrate_sqlite_to_postgres import target_integrity
 
 
 def _is_postgres():
@@ -26,10 +27,10 @@ def main():
                 # Basic connectivity and schema sanity check.
                 source.execute('SELECT 1').fetchone()
                 version = source.execute('SELECT MAX(version) FROM schema_version').fetchone()[0]
-                unbalanced = list(source.execute('SELECT e.id FROM ledger_entries e LEFT JOIN ledger_lines l ON l.entry_id=e.id GROUP BY e.id HAVING COALESCE(SUM(l.debit),0)!=COALESCE(SUM(l.credit),0) OR COUNT(l.id)!=2'))
-                if unbalanced:
-                    raise SystemExit(f'Health check failed: unbalanced entries={len(unbalanced)}')
-            print(f'PostgreSQL connection and journal balances: OK (schema version {version})')
+                issues = target_integrity(source)
+                if issues:
+                    raise SystemExit('Health check failed: ' + '; '.join(issues))
+            print(f'PostgreSQL constraints and journal balances: OK (schema version {version})')
             return
         if args.command == 'backup':
             raise SystemExit('Backup for PostgreSQL is not handled by this script. Use pg_dump with your deployment credentials (for example: pg_dump --format=custom --file=nexus.dump "$NEXUS_DATABASE_URL").')

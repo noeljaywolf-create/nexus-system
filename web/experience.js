@@ -69,6 +69,7 @@ function encodeFile(file){return new Promise((resolve,reject)=>{const reader=new
 async function documentMetadata(id){const d=await api('/documents/'+id);state.editDocumentMetadata=id;modal('Edit document details',`<div class="form-grid">${field('title','Document title','text',d.title,{full:true,maxlength:200})}${field('folder','Folder','text',d.folder,{maxlength:80})}${field('tags','Tags (comma separated)','text',d.tags.join(', '),{required:false,maxlength:400})}${area('body','Description / note',d.body)}</div>`,'document-metadata','Save changes');$('#modal').classList.remove('document-dialog');}
 
 function tableText(cell){const select=cell.querySelector('select');if(select)return select.value;const clone=cell.cloneNode(true);clone.querySelectorAll('.btn,.icon-button').forEach(n=>n.remove());return clone.textContent.trim().replace(/\s+/g,' ');}
+function tableSortValue(cell){const number=cell.dataset.sortNumber;return number!==undefined&&number!==''&&Number.isFinite(Number(number))?Number(number):tableText(cell);}
 function tableExportSource(){
   const sources={Projects:['projects',state.projects],Tasks:['tasks',state.tasks],Customers:['customers',state.customers],Procurement:['requisitions',state.requisitions],Assets:['assets',state.assets],Contracts:['contracts',state.contracts],People:['people',state.people],Meetings:['meetings',state.meetings],Documents:['documents',state.documents],'Audit log':['audit',state.audit],'Audit trail':['audit',state.audit]};
   let value=sources[state.page];
@@ -90,7 +91,7 @@ function enhanceTables(){
   document.querySelectorAll('#app .table-wrap:not([data-enhanced])').forEach(host=>{
     if(host.querySelector('.overview-table')){host.dataset.enhanced='skip';return;}
     const table=host.querySelector('table'),tbody=table?.querySelector('tbody');if(!tbody)return;
-    host._exportSource=tableExportSource();host.dataset.enhanced='true';host.classList.add('managed-table');host._rows=Array.from(tbody.rows).map((row,index)=>({row,id:row.dataset.exportId||tableExportSource().records[index]?.id,text:Array.from(row.cells).map(tableText).join(' ').toLowerCase(),cells:Array.from(row.cells).map(tableText)}));host._page=0;host._size=10;host._query='';host._sort=null;
+    host._exportSource=host.dataset.exportSource?JSON.parse(host.dataset.exportSource):tableExportSource();host.dataset.enhanced='true';host.classList.add('managed-table');host._rows=Array.from(tbody.rows).map((row,index)=>({row,id:row.dataset.exportId||host._exportSource.records[index]?.id,text:Array.from(row.cells).map(tableText).join(' ').toLowerCase(),cells:Array.from(row.cells).map(tableText),sortValues:Array.from(row.cells).map(tableSortValue)}));host._page=0;host._size=10;host._query='';host._sort=null;
     const toolbar=document.createElement('div');toolbar.className='table-toolbar';toolbar.innerHTML=`<div class="filter-search">${nexusIcon('search')}<input type="search" placeholder="Filter records…" aria-label="Filter table records"></div><span class="table-record-count"></span><button class="btn" data-table-action="export">${nexusIcon('download')} Export CSV</button>`;host.prepend(toolbar);
     const footer=document.createElement('div');footer.className='table-pagination';footer.innerHTML='<span class="table-range"></span><div><label>Rows <select aria-label="Rows per page"><option>10</option><option>25</option><option>50</option></select></label><button class="icon-button" data-table-action="previous" aria-label="Previous page">‹</button><button class="icon-button" data-table-action="next" aria-label="Next page">›</button></div>';host.append(footer);
     toolbar.querySelector('input').addEventListener('input',e=>{host._query=e.target.value.toLowerCase();host._page=0;applyTable(host);});footer.querySelector('select').addEventListener('change',e=>{host._size=Number(e.target.value);host._page=0;applyTable(host);});
@@ -100,7 +101,7 @@ function enhanceTables(){
 }
 function applyTable(host){
   let rows=host._rows.filter(r=>!host._query||r.text.includes(host._query));
-  if(host._sort){const {index,ascending}=host._sort;rows.sort((a,b)=>a.cells[index].localeCompare(b.cells[index],undefined,{numeric:true,sensitivity:'base'})*(ascending?1:-1));}
+  if(host._sort){const {index,ascending}=host._sort;rows.sort((a,b)=>{const x=a.sortValues[index],y=b.sortValues[index];return (typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),undefined,{numeric:true,sensitivity:'base'}))*(ascending?1:-1);});}
   host._filtered=rows;host._page=Math.min(Math.max(0,host._page),Math.max(0,Math.ceil(rows.length/host._size)-1));
   const start=host._page*host._size,shown=new Set(rows.slice(start,start+host._size));
   host._rows.forEach(r=>r.row.hidden=!shown.has(r));const tbody=host.querySelector('tbody');rows.forEach(r=>tbody.append(r.row));
@@ -108,7 +109,7 @@ function applyTable(host){
   Array.from(host.querySelectorAll('th')).forEach((th,i)=>{th.setAttribute('aria-sort',host._sort?.index===i?(host._sort.ascending?'ascending':'descending'):'none');});
 }
 
-function refreshManagedTable(element){const host=element.closest('.managed-table');if(!host?._rows)return;host._rows.forEach(r=>{r.cells=Array.from(r.row.cells).map(tableText);r.text=r.cells.join(' ').toLowerCase();});applyTable(host);}
+function refreshManagedTable(element){const host=element.closest('.managed-table');if(!host?._rows)return;host._rows.forEach(r=>{r.cells=Array.from(r.row.cells).map(tableText);r.sortValues=Array.from(r.row.cells).map(tableSortValue);r.text=r.cells.join(' ').toLowerCase();});applyTable(host);}
 document.addEventListener('DOMContentLoaded',()=>{
   document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=nexusIcon(el.dataset.icon));
   const observer=new MutationObserver(()=>enhanceTables());observer.observe($('#app'),{childList:true,subtree:true});

@@ -21,8 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, quote
 import threading
-import subprocess
-import tempfile
+from upload_scanner import scan_upload, ScanError
 import workflows
 import ai_gateway
 import local_agent
@@ -44,6 +43,69 @@ RECORD_TABLES={'product':'products','customer':'customers','supplier':'suppliers
 REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{8,128}$')
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS = {}
+_METRICS_LOCK = threading.Lock()
+_METRICS = {
+    'started_at': datetime.now(timezone.utc).isoformat(timespec='microseconds'),
+    'requests_total': 0,
+    'requests_by_method': {},
+    'responses_by_status_class': {'2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, 'other': 0},
+    'responses_by_status': {},
+    'rate_limit_rejections_total': 0,
+    'auth_failures_total': 0,
+    'auth_rate_limit_total': 0,
+    'idempotency_conflicts_total': 0,
+    'idempotency_replays_total': 0,
+    'scan_failures_total': 0,
+    'conflicts_total': 0,
+    'server_errors_total': 0,
+    'request_duration_ms': {'count': 0, 'total': 0, 'max': 0},
+}
+
+
+def metrics_observe(method, status, duration_ms, **signals):
+    cls = f'{status // 100}xx' if 200 <= status <= 599 else 'other'
+    with _METRICS_LOCK:
+        _METRICS['requests_total'] += 1
+        _METRICS['requests_by_method'][method] = _METRICS['requests_by_method'].get(method, 0) + 1
+        _METRICS['responses_by_status_class'][cls] = _METRICS['responses_by_status_class'].get(cls, 0) + 1
+        key = str(status)
+        _METRICS['responses_by_status'][key] = _METRICS['responses_by_status'].get(key, 0) + 1
+        dur = _METRICS['request_duration_ms']
+        dur['count'] += 1
+        dur['total'] += duration_ms
+        if duration_ms > dur['max']:
+            dur['max'] = duration_ms
+        for name, value in signals.items():
+            if name in _METRICS and isinstance(value, int):
+                _METRICS[name] += value
+
+
+def metrics_snapshot():
+    with _METRICS_LOCK:
+        dur = dict(_METRICS['request_duration_ms'])
+        count = dur['count'] or 1
+        return {
+            'started_at': _METRICS['started_at'],
+            'requests_total': _METRICS['requests_total'],
+            'requests_by_method': dict(_METRICS['requests_by_method']),
+            'responses_by_status_class': dict(_METRICS['responses_by_status_class']),
+            'responses_by_status': dict(_METRICS['responses_by_status']),
+            'rate_limit_rejections_total': _METRICS['rate_limit_rejections_total'],
+            'auth_failures_total': _METRICS['auth_failures_total'],
+            'auth_rate_limit_total': _METRICS['auth_rate_limit_total'],
+            'idempotency_conflicts_total': _METRICS['idempotency_conflicts_total'],
+            'idempotency_replays_total': _METRICS['idempotency_replays_total'],
+            'scan_failures_total': _METRICS['scan_failures_total'],
+            'conflicts_total': _METRICS['conflicts_total'],
+            'server_errors_total': _METRICS['server_errors_total'],
+            'request_duration_ms': {**dur, 'avg': round(dur['total'] / count, 2)},
+        }
+
+
+def log_event(event, **fields):
+    payload = {'ts': now(), 'event': event}
+    payload.update({k: v for k, v in fields.items() if v is not None})
+    print(json.dumps(payload, ensure_ascii=False, separators=(',', ':')), flush=True)
 
 def rate_allow(key, limit, window):
     now_ts = int(time.time())
@@ -64,21 +126,6 @@ def now():
 
 def uid():
     return uuid.uuid4().hex
-
-def scan_upload(content, filename='upload.bin'):
-    cmd=os.environ.get('NEXUS_UPLOAD_SCAN_CMD','').strip()
-    if not cmd: return
-    suffix=Path(filename).suffix
-    fd,path=tempfile.mkstemp(suffix=suffix)
-    try:
-        with os.fdopen(fd,'wb') as f: f.write(content)
-        rendered=cmd.replace('{file}', path)
-        proc=subprocess.run(rendered, shell=True, capture_output=True, text=True, timeout=int(os.environ.get('NEXUS_UPLOAD_SCAN_TIMEOUT','20')))
-        if proc.returncode!=0:
-            raise APIError(400,'Upload blocked by security scan')
-    finally:
-        try: os.remove(path)
-        except Exception: pass
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
@@ -216,6 +263,77 @@ class Service:
 
     def write(self):
         self.allow('admin', 'manager', 'finance', 'member')
+
+    def authorize_replay(self, method, path, data, value, status):
+        """Read-only gate before ANY cached response is disclosed.
+
+        Keep this hook when changing idempotency reservation/storage. Never call
+        post/patch here: completed transitions must not execute twice. New routes
+        require an explicit policy; unsupported/error responses fail closed.
+        """
+        require(status == 200 and isinstance(value, dict), 'This response cannot be safely replayed', 409)
+        parts=path.strip('/').split('/'); resource=parts[1] if len(parts)>1 else ''
+        action=parts[3] if len(parts)==4 else ''
+        creation={table:kind for kind,table in RECORD_TABLES.items()}
+        if method=='POST' and len(parts)==2 and resource in creation:
+            self.write()
+            if resource=='products':self.allow('admin','manager')
+            if resource=='assets':self.allow('admin','manager')
+            self.business_record(creation[resource],value.get('id'))
+        elif method=='POST' and resource=='projects' and len(parts)==2:
+            self.write();self.project(value.get('id'))
+        elif method=='POST' and resource=='conversations' and len(parts)==2:
+            self.write();self.conversation(value.get('id'))
+        elif method=='POST' and resource=='requisitions' and action in ('submit','review','order'):
+            self.write();r=self.visible_record('requisitions',parts[2])
+            if action=='submit':require(r['created_by']==self.user,'Only the requester may submit',403)
+            else:self.allow('admin','manager')
+            if action=='review':require(r['created_by']!=self.user,'You cannot review your own requisition',403)
+            if action=='order':self.business_record('purchase_order',value.get('id'))
+        elif method=='POST' and resource=='invoices' and action in ('issue','payment','void'):
+            self.business_record('invoice',parts[2])
+        elif method=='POST' and resource=='products' and action=='stock':
+            self.allow('admin','manager');self.one('products',parts[2])
+        elif method=='POST' and resource=='conversations' and action in ('messages','read'):
+            self.conversation(parts[2])
+            if action=='messages':self.write();self.message(value.get('id'))
+        elif method=='POST' and resource=='messages' and action in ('react','attachments'):
+            self.write();m=self.message(parts[2])
+            if action=='attachments':require(m['author_id']==self.user,'Only the author can attach files',403)
+        elif method=='POST' and resource=='record-conversations' and len(parts)==2:
+            self.business_record(data.get('record_kind'),data.get('record_id'));self.conversation(value.get('id'))
+        elif method=='POST' and (resource=='document-uploads' and len(parts)==2 or resource=='documents' and action=='versions'):
+            self.write();doc=self.visible_record('documents',value.get('id'))
+            if action=='versions':require(self.role in ('admin','manager') or doc['created_by']==self.user,'Only the document owner or a manager may upload a version',403)
+        elif method=='POST' and resource=='extract' and len(parts)==2:
+            self.write();self.message(data.get('message_id'))
+        elif method=='POST' and resource=='assistant' and len(parts)==2:
+            self.conversation(data.get('conversation_id'))
+            for message_id in value.get('source_message_ids',[]):self.message(message_id)
+        elif method=='PATCH' and len(parts)==3 and resource in ('tasks','projects','customers','messages','documents','requisitions','assets','contracts'):
+            self.write()
+            if resource=='projects':
+                p=self.project(parts[2]);require(self.role=='admin' or p['owner_id']==self.user,'Only the owner or administrator may update the project',403)
+            else:
+                r=self.visible_record(resource,parts[2])
+                if resource=='tasks':require(self.role in ('admin','manager') or self.user in (r['assignee_id'],r['created_by']),'Only the assignee, creator or manager may update this task',403)
+                if resource=='documents':require(self.role in ('admin','manager') or r['created_by']==self.user,'Only the document owner or a manager may edit this document',403)
+                if resource=='requisitions':require(r['created_by']==self.user,'Only the requester may edit',403)
+                if resource=='assets':self.allow('admin','manager')
+                if resource=='contracts':self.allow('admin','manager','finance')
+                if resource=='messages':
+                    if 'pinned' in data:self.allow('admin','manager')
+                    else:require(r['author_id']==self.user,'Only the author can edit or remove a message',403)
+        else:
+            # Membership/invitation/workflow/package and future routes may return
+            # capability tokens or nested snapshots. Do not replay them unchecked.
+            raise APIError(409,'Replay is not supported for this endpoint; refresh its current state')
+        # Validate both requested context and cached snapshot context. The latter
+        # protects derived results even when their request used no explicit link.
+        for context in (data,value):
+            if context.get('project_id'):self.project(context['project_id'])
+            if context.get('source_message_id'):self.message(context['source_message_id'])
+        if value.get('conversation_id'):self.conversation(value['conversation_id'])
 
     def member(self, user_id, allow_inactive=False):
         require(isinstance(user_id,str) and re.fullmatch(r'[a-f0-9]{32}',user_id),'Select a valid workspace member')
@@ -567,7 +685,8 @@ class Service:
             try: content=base64.b64decode(text(data,'content',limit=MAX_BODY),validate=True)
             except (binascii.Error,ValueError): raise APIError(400,'Invalid attachment encoding')
             require(0<len(content)<=5*1024*1024,'Files must be between 1 byte and 5 MB')
-            scan_upload(content, filename)
+            try: scan_upload(content, filename)
+            except ScanError as exc: raise APIError(exc.status,str(exc)) from None
             self.db.execute('INSERT INTO attachments VALUES(?,?,?,?,?,?,?,?,?)',(record_id,self.org,m['conversation_id'],m['id'],filename,mime,content,self.user,timestamp))
             self.audit('upload','attachment',record_id,{'filename':filename,'bytes':len(content)})
             return {'id':record_id,'filename':filename}
@@ -735,6 +854,10 @@ class Service:
         parts=path.strip('/').split('/'); require(len(parts)==3,'Endpoint not found',404)
         table,record_id=parts[1],parts[2]; timestamp=now()
         if table=='people':
+            if getattr(self.db,'is_postgres',False):
+                self.db.execute('SELECT id FROM organizations WHERE id=? FOR UPDATE',(self.org,)).fetchone()
+            # The actor may have been demoted while waiting for the shared lock.
+            self.role=self.member(self.user)['role']
             self.allow('admin'); member=self.member(record_id, allow_inactive=True)
             role=enum(data,'role',ROLES,member['role'])
             department=text(data,'department',False,100)
@@ -785,9 +908,12 @@ class Service:
         if table=='documents':
             return self.document_store().patch(record_id,data)
         if table=='requisitions':
+            self.lock('requisitions',record_id)
             r=self.visible_record('requisitions',record_id)
             require(r['created_by']==self.user,'Only the requester may edit',403); require(r['status'] in ('draft','rejected'),'Submitted requisitions cannot be edited',409)
-            self.db.execute('UPDATE requisitions SET item=?,quantity=?,unit_price=?,notes=?,status=? WHERE org_id=? AND id=?',(text(data,'item',limit=200),integer(data,'quantity'),money(data,'unit_price'),text(data,'notes',False,10000),'draft',self.org,record_id)); self.audit('edit_draft','requisition',record_id); return self.one('requisitions',record_id)
+            changed=self.db.execute('UPDATE requisitions SET item=?,quantity=?,unit_price=?,notes=?,status=? WHERE org_id=? AND id=? AND status IN (?,?)',(text(data,'item',limit=200),integer(data,'quantity'),money(data,'unit_price'),text(data,'notes',False,10000),'draft',self.org,record_id,'draft','rejected')).rowcount
+            require(changed==1,'This request changed before it could be saved. Refresh and try again.',409)
+            self.audit('edit_draft','requisition',record_id); return self.one('requisitions',record_id)
         if table=='assets':
             self.allow('admin','manager'); self.visible_record('assets',record_id)
             status=enum(data,'status',{'available','assigned','maintenance','retired'})
@@ -806,9 +932,8 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(30)
 
     def log_message(self, fmt, *args):
-        # Avoid logging invitations, queries or message contents.
-        rid=getattr(self,'request_id','-')
-        print(f'{self.address_string()} {self.command} {urlsplit(self.path).path} {args[1] if len(args)>1 else ""} rid={rid}',flush=True)
+        # Structured request completion is emitted in dispatch finally.
+        return
 
     def headers_common(self,allow_frame=False):
         request_id=getattr(self,'request_id','')
@@ -830,19 +955,27 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, value, status=200, cookie=None):
         if status >= 400 and isinstance(value, dict) and 'error' in value and 'request_id' not in value:
             value = {**value, 'request_id': getattr(self, 'request_id', '')}
+        self._response_status = status
+        self._response_started = True
         payload=json.dumps(value,ensure_ascii=False).encode('utf-8')
-        idem=getattr(self,'_idem',None); idem_db=getattr(self,'_idem_db',None)
-        if idem and idem_db and status<500:
-            org_id,user_id,key,method,path,fp=idem
-            try:
-                idem_db.execute('INSERT OR IGNORE INTO idempotency_keys(org_id,user_id,key,method,path,fingerprint,status,body,created_at) VALUES(?,?,?,?,?,?,?,?,?)',(org_id,user_id,key,method,path,fp,status,payload.decode('utf-8'),now()))
-                idem_db.commit()
-            except Exception:
-                try: idem_db.rollback()
-                except Exception: pass
         self.send_response(status); self.headers_common(); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Content-Length',str(len(payload)))
         if cookie: self.send_header('Set-Cookie',cookie)
         self.end_headers(); self.wfile.write(payload)
+
+    def complete(self, db, value):
+        """Persist the exact successful response BEFORE committing its effects.
+
+        Exceptions escape the connection context, rolling back effects and key.
+        Never cache errors: transient failures must release the claim for retry.
+        """
+        body=json.dumps(value,ensure_ascii=False)
+        idem=getattr(self,'_idem',None)
+        if idem:
+            org_id,user_id,key,method,path,fp=idem
+            changed=db.execute('UPDATE idempotency_keys SET status=?,body=? WHERE org_id=? AND user_id=? AND key=? AND status=0',(200,body,org_id,user_id,key)).rowcount
+            require(changed==1,'Idempotency claim could not be finalized. Retry with a new key.',409)
+        db.commit()
+        return self.reply(value)
 
     def body(self):
         if hasattr(self,'_request_data'):
@@ -868,7 +1001,14 @@ class Handler(BaseHTTPRequestHandler):
         try: cookies.load(self.headers.get('Cookie',''))
         except Exception: raise APIError(401,'Sign in required')
         token=cookies.get('nexus_session'); require(token is not None,'Sign in required',401)
-        row=db.execute('SELECT s.*,u.name,u.email,m.role FROM sessions s JOIN users u ON u.id=s.user_id JOIN memberships m ON m.org_id=s.org_id AND m.user_id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND m.active=1',(digest(token.value),int(time.time()))).fetchone()
+        sql='SELECT s.*,u.name,u.email,m.role FROM sessions s JOIN users u ON u.id=s.user_id JOIN memberships m ON m.org_id=s.org_id AND m.user_id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND m.active=1'
+        params=(digest(token.value),int(time.time()))
+        row=db.execute(sql,params).fetchone()
+        if row is not None and self.command=='PATCH' and urlsplit(self.path).path.startswith('/api/people/') and getattr(db,'is_postgres',False):
+            # Lock before last_seen: a waiting request must not hold the session
+            # row that the winning administrator may need to revoke.
+            db.execute('SELECT id FROM organizations WHERE id=? FOR UPDATE',(row['org_id'],)).fetchone()
+            row=db.execute(sql,params).fetchone()
         require(row is not None,'Session expired. Sign in again.',401)
         if self.command!='GET': require(hmac.compare_digest(self.headers.get('X-CSRF-Token',''),row['csrf']),'Invalid CSRF token',403)
         if self.command!='GET':
@@ -892,6 +1032,8 @@ class Handler(BaseHTTPRequestHandler):
         ip_key=digest('ip|'+self.client_address[0]+'|'+path)
         attempt=db.execute('SELECT * FROM login_attempts WHERE key=?',(key,)).fetchone()
         ip_attempt=db.execute('SELECT * FROM login_attempts WHERE key=?',(ip_key,)).fetchone()
+        if (attempt and current-attempt['window_start']<900 and attempt['failures']>=10) or (ip_attempt and current-ip_attempt['window_start']<900 and ip_attempt['failures']>=40):
+            self._signals['auth_rate_limit_total']=self._signals.get('auth_rate_limit_total',0)+1
         require(not attempt or current-attempt['window_start']>=900 or attempt['failures']<10,'Too many attempts. Try again in 15 minutes.',429)
         require(not ip_attempt or current-ip_attempt['window_start']>=900 or ip_attempt['failures']<40,'Too many authentication attempts from this network. Try again in 15 minutes.',429)
         user=db.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
@@ -901,6 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
                 for attempt_key, window in ((key, 900), (ip_key, 900)):
                     db.execute('INSERT INTO login_attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET failures=CASE WHEN ?-login_attempts.window_start>=? THEN 1 ELSE login_attempts.failures+1 END,window_start=CASE WHEN ?-login_attempts.window_start>=? THEN ? ELSE login_attempts.window_start END',(attempt_key,current,current,window,current,window,current))
                 db.commit()
+                self._signals['auth_failures_total']=self._signals.get('auth_failures_total',0)+1
                 raise APIError(401,'Email or password is incorrect')
             org=db.execute('SELECT org_id FROM memberships WHERE user_id=? AND active=1 ORDER BY org_id',(user['id'],)).fetchone()
             require(org is not None,'No active organization membership',403)
@@ -928,6 +1071,7 @@ class Handler(BaseHTTPRequestHandler):
                     for attempt_key, window in ((key, 900), (ip_key, 900)):
                         db.execute('INSERT INTO login_attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET failures=CASE WHEN ?-login_attempts.window_start>=? THEN 1 ELSE login_attempts.failures+1 END,window_start=CASE WHEN ?-login_attempts.window_start>=? THEN ? ELSE login_attempts.window_start END',(attempt_key,current,current,window,current,window,current))
                     db.commit()
+                    self._signals['auth_failures_total']=self._signals.get('auth_failures_total',0)+1
                     raise APIError(401,'Email or password is incorrect')
                 user_id=user['id']
             else:
@@ -941,6 +1085,11 @@ class Handler(BaseHTTPRequestHandler):
         raise APIError(404,'Endpoint not found')
 
     def dispatch(self):
+        self._idem=None
+        self._started=time.monotonic()
+        self._signals={}
+        self._response_status=500
+        self._response_started=False
         raw_path=urlsplit(self.path)
         path=raw_path.path
         incoming=self.headers.get('X-Request-ID','').strip()
@@ -950,6 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
                 limit = RATE_LIMIT_GET if self.command == 'GET' else RATE_LIMIT_MUTATE
                 bucket_key = f"api:{self.client_address[0]}:{self.command}"
                 if not rate_allow(bucket_key, limit, 60):
+                    self._signals['rate_limit_rejections_total']=self._signals.get('rate_limit_rejections_total',0)+1
                     raise APIError(429, 'Too many requests. Please slow down and retry shortly.')
             # Consume bounded bodies before returning an authorization error, avoiding
             # a TCP reset when a client is still sending its request.
@@ -968,8 +1118,15 @@ class Handler(BaseHTTPRequestHandler):
                     require(file.is_relative_to((ROOT/'web/vendor/pdfjs').resolve()) and file.is_file(),'Not found',404)
                 else:raise APIError(404,'Not found')
                 payload=file.read_bytes();mime='text/javascript' if file.suffix in ('.js','.mjs') else mimetypes.guess_type(file.name)[0] or 'application/octet-stream'
-                self.send_response(200); self.headers_common(allow_frame=path=='/pdf-preview.html'); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(payload))); self.end_headers(); self.wfile.write(payload); return
+                self._response_status=200
+                self._response_status=200; self._response_started=True; self.send_response(200); self.headers_common(allow_frame=path=='/pdf-preview.html'); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(len(payload))); self.end_headers(); self.wfile.write(payload); return
             if self.command!='GET': self.check_origin()
+            if self.command!='GET' and (path.startswith('/api/auth/') or path=='/api/demo-workspace'):
+                require(not self.headers.get('Idempotency-Key','').strip(),'Idempotency keys are not supported for session-changing endpoints',400)
+            if self.command!='GET' and path=='/api/assistant':
+                # Provider calls deliberately release the transaction and commit
+                # usage auditing first; they cannot promise atomic replay.
+                require(not self.headers.get('Idempotency-Key','').strip(),'Idempotency keys are not supported for assistant generation',400)
             with connect_db() as db:
                 db.execute('BEGIN IMMEDIATE' if self.command!='GET' or path.startswith('/api/exports/') else 'BEGIN')
                 if path=='/api/auth/demo' and self.command=='POST':
@@ -986,28 +1143,49 @@ class Handler(BaseHTTPRequestHandler):
                 if path in ('/api/auth/register','/api/auth/login','/api/auth/join') and self.command=='POST':
                     value,cookie=self.auth(db,path,self.body()); db.commit(); return self.reply(value,cookie=cookie)
                 identity=self.identity(db); identity['request_id']=self.request_id; service=Service(db,identity)
-                idem_key=self.headers.get('Idempotency-Key','').strip()[:128] if self.command in ('POST','PUT','PATCH','DELETE') else ''
+                if path=='/api/ops/metrics' and self.command=='GET':
+                    service.allow('admin')
+                    db.commit()
+                    return self.reply(metrics_snapshot())
+                idem_key=self.headers.get('Idempotency-Key','').strip() if self.command in ('POST','PUT','PATCH','DELETE') else ''
+                require(len(idem_key)<=128,'Idempotency key must not exceed 128 characters')
                 if idem_key:
                     idem_fp=hashlib.sha256(json.dumps(self.body(),sort_keys=True,separators=(',',':')).encode()).hexdigest()
+                    if getattr(db,'is_postgres',False):
+                        # Lock ordering: membership org lock (people PATCH only),
+                        # session row (identity), per-(org,user,key) advisory lock,
+                        # then business rows. Never acquire these in reverse order.
+                        # Transaction-scoped, released on commit/rollback/crash;
+                        # unrelated keys/orgs do not share a global write lock.
+                        lock_id=int.from_bytes(hashlib.sha256(json.dumps([identity['org_id'],identity['user_id'],idem_key]).encode()).digest()[:8],'big',signed=True)
+                        db.execute('SELECT pg_advisory_xact_lock(?)',(lock_id,)).fetchone()
                     existing=db.execute('SELECT method,path,fingerprint,status,body FROM idempotency_keys WHERE org_id=? AND user_id=? AND key=?',(identity['org_id'],identity['user_id'],idem_key)).fetchone()
                     if existing:
                         if existing['method']!=self.command or existing['path']!=path:
                             raise APIError(409,'Idempotency key was already used for a different request')
                         if existing['fingerprint'] and existing['fingerprint']!=idem_fp:
                             raise APIError(409,'Idempotency key was already used with a different request payload')
-                        db.rollback(); self.reply(json.loads(existing['body']), status=existing['status']); return
-                    self._idem=(identity['org_id'],identity['user_id'],idem_key,self.command,path,idem_fp); self._idem_db=db
+                        require(existing['status']!=0,'A previous attempt with this idempotency key did not complete. Retry with a new key.',409)
+                        cached=json.loads(existing['body'])
+                        service.authorize_replay(self.command,path,self.body(),cached,existing['status'])
+                        self._signals['idempotency_replays_total']=self._signals.get('idempotency_replays_total',0)+1
+                        db.rollback(); self.reply(cached, status=existing['status']); return
+                    # Claim before mutation so concurrent/retried requests cannot execute
+                    # business effects twice. The row is rolled back with the transaction.
+                    db.execute('INSERT INTO idempotency_keys(org_id,user_id,key,method,path,fingerprint,status,body,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                               (identity['org_id'],identity['user_id'],idem_key,self.command,path,idem_fp,0,'',now()))
+                    self._idem=(identity['org_id'],identity['user_id'],idem_key,self.command,path,idem_fp)
                 if path=='/api/workflows' or path.startswith('/api/workflows/'):
                     engine=workflows.Workflows(service,require);parts=path.split('/')
                     if self.command=='GET':value=engine.list() if len(parts)==3 else engine.detail(parts[3])
                     elif self.command=='POST':value=engine.post(parts[3] if len(parts)>3 else None,parts[4] if len(parts)>4 else '',self.body())
                     else:raise APIError(405,'Method not allowed')
-                    db.commit();return self.reply(value)
+                    return self.complete(db,value)
                 if path.startswith('/api/exports/') and path.endswith('.csv') and self.command=='GET':
                     resource=path.split('/')[-1][:-4]
                     payload=make_csv(service,resource,parse_qs(urlsplit(self.path).query),require)
                     service.audit('export','report',resource,{'format':'csv'})
-                    db.commit();self.send_response(200);self.headers_common();self.send_header('Content-Type','text/csv; charset=utf-8')
+                    db.commit();self._response_status=200;self._response_started=True;self.send_response(200);self.headers_common();self.send_header('Content-Type','text/csv; charset=utf-8')
                     self.send_header('Content-Disposition','attachment; filename="nexus-'+resource+'.csv"');self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload);return
                 if path=='/api/demo-workspace' and self.command=='POST':
                     service.allow('admin');require(os.environ.get('NEXUS_DISABLE_DEMO')!='1','Demo workspaces are disabled',403)
@@ -1018,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path.startswith('/api/document-files/') and self.command=='GET':
                     f=service.document_store().file(path.split('/')[-1]);preview=parse_qs(urlsplit(self.path).query).get('preview',['0'])[0]=='1'
                     require(not preview or f['mime'] in PREVIEWABLE,'This format is available as a download only',415)
-                    db.commit();self.send_response(200);self.headers_common(allow_frame=preview)
+                    db.commit();self._response_status=200;self._response_started=True;self.send_response(200);self.headers_common(allow_frame=preview)
                     self.send_header('Content-Type',f['mime'] if preview else 'application/octet-stream')
                     self.send_header('Content-Disposition',('inline' if preview else 'attachment')+"; filename*=UTF-8''"+quote(f['filename'],safe=''))
                     self.send_header('Content-Length',str(len(f['content'])));self.end_headers();self.wfile.write(f['content']);return
@@ -1059,7 +1237,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute('DELETE FROM sessions WHERE token_hash=?',(identity['token_hash'],)); db.commit(); return self.reply({'ok':True},cookie='nexus_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
                 if path.startswith('/api/attachments/') and self.command=='GET':
                     a=service.one('attachments',path.split('/')[-1]); service.conversation(a['conversation_id']); m=service.message(a['message_id']); require(not m['deleted_at'],'Attachment unavailable',404)
-                    db.commit(); self.send_response(200); self.headers_common(); self.send_header('Content-Type','application/octet-stream'); self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(a['filename'],safe='')); self.send_header('Content-Length',str(len(a['content']))); self.end_headers(); self.wfile.write(a['content']); return
+                    db.commit(); self._response_status=200; self._response_started=True; self.send_response(200); self.headers_common(); self.send_header('Content-Type','application/octet-stream'); self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(a['filename'],safe='')); self.send_header('Content-Length',str(len(a['content']))); self.end_headers(); self.wfile.write(a['content']); return
                 if self.command=='GET': value=service.get(path,parse_qs(urlsplit(self.path).query))
                 elif self.command=='POST':
                     value=service.post(path,self.body())
@@ -1070,14 +1248,27 @@ class Handler(BaseHTTPRequestHandler):
                         value['conversation_id']=service.record_conversation(kind,value['id'])['id']
                 elif self.command=='PATCH': value=service.patch(path,self.body())
                 else: raise APIError(405,'Method not allowed')
-                db.commit()
                 if self.command=='GET':
+                    db.commit()
                     db.execute('UPDATE sessions SET last_seen=? WHERE token_hash=?',(int(time.time()),identity['token_hash']))
                     db.commit()
-                self.reply(value)
+                    self.reply(value)
+                else:
+                    self.complete(db,value)
         except APIError as exc:
-            self.reply({'error':exc.message},exc.status)
-        except (BrokenPipeError, ConnectionResetError):
+            if exc.status == 409:
+                self._signals['conflicts_total']=self._signals.get('conflicts_total',0)+1
+                if 'Idempotency' in exc.message or 'idempotency' in exc.message:
+                    self._signals['idempotency_conflicts_total']=self._signals.get('idempotency_conflicts_total',0)+1
+            if exc.status in (400, 503) and 'scan' in exc.message.lower():
+                self._signals['scan_failures_total']=self._signals.get('scan_failures_total',0)+1
+            if exc.status >= 500:
+                self._signals['server_errors_total']=self._signals.get('server_errors_total',0)+1
+            if not getattr(self, '_response_started', False):
+                self.reply({'error':exc.message},exc.status)
+            else:
+                log_event('request.error_after_response',request_id=getattr(self,'request_id',''),method=self.command,path=urlsplit(self.path).path,status=exc.status,error_type=type(exc).__name__)
+        except ConnectionError:
             pass
         except Exception as exc:
             pg_types = nexus_db.postgres_exception_types()
@@ -1094,15 +1285,31 @@ class Handler(BaseHTTPRequestHandler):
                     message='This invoice action has already been recorded.'
                 elif ('approvals' in detail or 'requisition_stage_decisions' in detail) and 'UNIQUE' in detail.upper():
                     message='This approval decision conflicts with an existing review record.'
-                self.reply({'error':message},409)
+                if not getattr(self, '_response_started', False):
+                    self.reply({'error':message},409)
                 return
             if isinstance(exc, operational_types):
-                self.reply({'error':'Database is busy or unavailable. Please retry.'},503)
+                self._signals['server_errors_total']=self._signals.get('server_errors_total',0)+1
+                log_event('request.error',request_id=getattr(self,'request_id',''),method=self.command,path=urlsplit(self.path).path,status=503,error_type=type(exc).__name__)
+                if not getattr(self, '_response_started', False):
+                    self.reply({'error':'Database is busy or unavailable. Please retry.'},503)
                 return
             # Trace server-side failures for operators; never include request bodies or credentials.
+            self._signals['server_errors_total']=self._signals.get('server_errors_total',0)+1
+            log_event('request.error',request_id=getattr(self,'request_id',''),method=self.command,path=urlsplit(self.path).path,status=500,error_type=type(exc).__name__)
             import traceback
             traceback.print_exc()
-            self.reply({'error':'Unexpected server error. The change was not saved.'},500)
+            if not getattr(self, '_response_started', False):
+                self.reply({'error':'Unexpected server error. The change was not saved.'},500)
+        finally:
+            try:
+                duration_ms = round((time.monotonic() - getattr(self, '_started', time.monotonic())) * 1000, 2)
+                status = getattr(self, '_response_status', 500)
+                signals = getattr(self, '_signals', {})
+                metrics_observe(getattr(self, 'command', 'UNKNOWN'), status, duration_ms, **signals)
+                log_event('request.complete', request_id=getattr(self, 'request_id', '-'), method=getattr(self, 'command', ''), path=urlsplit(getattr(self, 'path', '/')).path, status=status, duration_ms=duration_ms)
+            except Exception:
+                pass
 
     do_GET=dispatch
     do_POST=dispatch

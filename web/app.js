@@ -11,8 +11,9 @@ const badge=s=>`<span class="status ${escape(s)}">${escape(String(s).replaceAll(
 const button=(label,action,id='',primary=false)=>`<button aria-label="${escape(label.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim()||(action==='navigate'?'Open '+id:action.replaceAll('-',' ')))}" class="btn ${primary?'primary':''}" data-action="${action}" data-id="${escape(id)}">${label}</button>`;
 const empty=(title,description,action='',label='Create first record')=>`<div class="card empty-state"><span class="spark">◇</span><h3>${title}</h3><p>${description}</p>${action&&canWrite()?button(label,action,'',true):''}</div>`;
 const heading=(title,sub,actions='')=>`<div class="titlebar"><div><div class="eyebrow">YOUR CONNECTED WORKSPACE</div><h1>${escape(title)}</h1><div class="subtitle">${escape(sub)}</div></div><div class="actions">${actions}</div></div>`;
-const table=(columns,rows)=>`<div class="card table-wrap"><table class="table"><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
-const cell=s=>`<td>${s}</td>`;
+const table=(columns,rows,source=null)=>`<div class="card table-wrap"${source?` data-export-source="${escape(JSON.stringify({...source,records:source.records.map(r=>({id:r.id}))}))}"`:''}><table class="table"><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+const cell=(s,number)=>`<td${Number.isFinite(number)?` data-sort-number="${number}"`:''}>${s}</td>`;
+const moneyCell=cents=>cell(currency(cents),cents??0);
 const field=(name,label,type='text',value='',opts={})=>{
   const input=`<input id="f-${name}" name="${name}" type="${type}" value="${escape(value)}" ${opts.required===false?'':'required'} ${opts.min!==undefined?`min="${opts.min}"`:''} ${opts.minlength?`minlength="${opts.minlength}"`:''} ${opts.step?`step="${opts.step}"`:''} ${opts.maxlength?`maxlength="${opts.maxlength}"`:''} ${opts.autocomplete?`autocomplete="${opts.autocomplete}"`:''} ${opts.placeholder?`placeholder="${escape(opts.placeholder)}"`:''}>`;
   return `<div class="${opts.full?'full':''}"><label for="f-${name}">${label}</label>${type==='password'?`<div class="password-control">${input}<button type="button" data-action="toggle-password" data-id="f-${name}" aria-label="Show password" aria-pressed="false">${nexusIcon('eye')}</button></div>`:input}</div>`;
@@ -24,23 +25,81 @@ const peopleOptions=()=>state.people.filter(p=>p.active).map(p=>[p.id,p.name]);
 const actorContext=()=>state.me?`<p class="hint"><b>Workspace:</b> ${escape(state.me.organization.name)} · <b>Your role:</b> ${escape(state.me.user.role)} · <b>Acting as:</b> ${escape(state.me.user.name)} &lt;${escape(state.me.user.email)}&gt;</p>`:'';
 
 const newIdemKey=()=>(globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID():('idem-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2));
+function intentStore(){
+  const uid=state.me?.user?.id,oid=state.me?.organization?.id;
+  if(!uid||!oid)return null;
+  return 'nexus-intents:'+uid+':'+oid;
+}
 function intentKey(scope){
   state.intentKeys=state.intentKeys||{};
-  if(!state.intentKeys[scope])state.intentKeys[scope]=newIdemKey();
-  return state.intentKeys[scope];
+  if(state.intentKeys[scope])return state.intentKeys[scope];
+  const store=intentStore();
+  if(store){
+    try{
+      const entries=JSON.parse(localStorage.getItem(store)||'{}');
+      if(entries[scope]?.key){state.intentKeys[scope]=entries[scope].key;return state.intentKeys[scope];}
+    }catch{/* ignore */}
+  }
+  const key=newIdemKey();
+  state.intentKeys[scope]=key;
+  if(store){
+    try{
+      const entries=JSON.parse(localStorage.getItem(store)||'{}');
+      if(Object.keys(entries).length>=100){const oldest=Object.entries(entries).sort((a,b)=>(a[1].created||0)-(b[1].created||0))[0];if(oldest)delete entries[oldest[0]];}
+      entries[scope]={key,created:Date.now()};
+      localStorage.setItem(store,JSON.stringify(entries));
+    }catch{/* Durable recovery is best-effort; in-memory key still prevents double-submit. */}
+  }
+  return key;
 }
-function clearIntentKey(scope){if(state.intentKeys)delete state.intentKeys[scope];}
+function clearIntentKey(scope){
+  if(state.intentKeys)delete state.intentKeys[scope];
+  const store=intentStore();
+  if(!store)return;
+  try{const entries=JSON.parse(localStorage.getItem(store)||'{}');delete entries[scope];localStorage.setItem(store,JSON.stringify(entries));}catch{/* ignore */}
+}
+const recoveryStore='nexus-critical-intents-v1';
+const criticalIntent=path=>/^\/(customers|suppliers|products|requisitions|invoices)(\/|$)/.test(path);
+function canonicalIntent(value){
+  if(Array.isArray(value))return value.map(canonicalIntent);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonicalIntent(value[k])]));
+  return value;
+}
+async function recoverIntent(path,method,data){
+  if(!state.me||!globalThis.crypto?.subtle||!globalThis.navigator?.locks)throw new Error('Safe retry recovery is unavailable. Do not resubmit until you have checked the current records.');
+  const scope=JSON.stringify([state.me.organization.id,state.me.user.user_id,method,path,canonicalIntent(data||{})]);
+  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(scope))),b=>b.toString(16).padStart(2,'0')).join('');
+  return navigator.locks.request(recoveryStore,async()=>{
+  let entries;
+  try{entries=JSON.parse(localStorage.getItem(recoveryStore)||'{}');if(!entries||typeof entries!=='object'||Array.isArray(entries))throw new Error();}
+  catch{throw new Error('Safe retry storage is unavailable. Check current records before resubmitting.');}
+  if(entries[hash]&&Date.now()-entries[hash].created>24*60*60*1000)throw new Error('This unresolved action is over 24 hours old. Reconcile current records before retrying; automatic recovery is blocked.');
+  if(!entries[hash]){
+    if(Object.keys(entries).length>=100)throw new Error('Unresolved retry storage is full. Reconcile pending actions before submitting more.');
+    entries[hash]={key:newIdemKey(),created:Date.now()};
+    try{localStorage.setItem(recoveryStore,JSON.stringify(entries));}catch{throw new Error('Cannot safely save retry identity. No request was sent.');}
+  }
+  return {key:entries[hash].key,clear(){return navigator.locks.request(recoveryStore,async()=>{try{const current=JSON.parse(localStorage.getItem(recoveryStore)||'{}');if(current[hash]?.key===entries[hash].key){delete current[hash];localStorage.setItem(recoveryStore,JSON.stringify(current));}}catch{/* Retaining a completed key is safer than losing an unresolved one. */}});}};
+  });
+}
 async function api(path,method='GET',data,opts={}){
   const options={method,headers:{'Accept':'application/json'},credentials:'same-origin'};
+  let recovery;
   if(method!=='GET'){
     options.headers['Content-Type']='application/json';
     if(state.csrf)options.headers['X-CSRF-Token']=state.csrf;
-    options.headers['Idempotency-Key']=opts.idempotencyKey||newIdemKey();
+    // Session-changing responses contain new cookies/CSRF state and must never
+    // replay. Assistant generation also releases its audit transaction early.
+    if(!path.startsWith('/auth/')&&path!=='/demo-workspace'&&path!=='/assistant'){
+      if(criticalIntent(path))recovery=await recoverIntent(path,method,data);
+      options.headers['Idempotency-Key']=recovery?.key||opts.idempotencyKey||newIdemKey();
+    }
     options.body=JSON.stringify(data||{});
   }
   let response;
   try{response=await fetch('/api'+path,options);}catch{throw new Error('Cannot reach the server. Check that Nexus is running.');}
   const result=await response.json();
+  if(response.ok||(response.status>=400&&response.status<500&&![401,408,429].includes(response.status)))await recovery?.clear();
   if(!response.ok){if(response.status===401&&state.me){state.me=null;stopPolling();showAuth('login');}throw new Error(result.error||'The request could not be completed.');}
   return result;
 }
@@ -91,8 +150,14 @@ async function render(){
   const routes={'Automations':renderAutomations,'Overview':overview,'Projects':projects,'Tasks':tasks,'Nexus Connect':connect,'Customers':customers,'Operations':operations,'Procurement':procurement,'Finance':finance,'Assets':assets,'Contracts':contracts,'Documents':knowledge,'Meetings':meetings,'People':people,'Industry apps':industry,'Intelligence':intelligence,'Audit log':audit,'Settings':settings};
   await (routes[state.page]||overview)();
 }
+// Capture tab identity before fetching, including repeated visits to the same tab.
+function beginTabRender(page,defaultTab=''){
+  const tab=state.tab||defaultTab;state.tab=tab;
+  const request=state.tabRenderRequest=(state.tabRenderRequest||0)+1,revision=state.revision,organization=state.me?.organization.id;
+  return {tab,current:()=>state.tabRenderRequest===request&&state.revision===revision&&state.page===page&&state.tab===tab&&state.me?.organization.id===organization};
+}
 function footer(){return `<div class="footer"><span>${nexusIcon('building')} ${escape(state.me.organization.name)} · ${state.me.organization.is_demo?'Sample workspace':'Connected workspace'}</span><span>${nexusIcon('shield')} ${escape(state.me.user.role)} access</span></div>`;}
-function projectRows(ps,ts=[]){return ps.map(p=>{const tasks=ts.filter(t=>t.project_id===p.id),done=tasks.filter(t=>t.status==='done').length,progress=tasks.length?Math.round(done/tasks.length*100):0;return `<tr>${cell(`<button class="link" data-action="project-detail" data-id="${p.id}">${escape(p.name)} ${p.private?'🔒':''}</button><span class="subtext">${escape(p.owner_name||'')}</span>`)}${cell(badge(p.status))}${cell(`${progress}% · ${done}/${tasks.length} tasks`)}${cell(currency(p.budget))}</tr>`;});}
+function projectRows(ps,ts=[]){return ps.map(p=>{const tasks=ts.filter(t=>t.project_id===p.id),done=tasks.filter(t=>t.status==='done').length,progress=tasks.length?Math.round(done/tasks.length*100):0;return `<tr>${cell(`<button class="link" data-action="project-detail" data-id="${p.id}">${escape(p.name)} ${p.private?'🔒':''}</button><span class="subtext">${escape(p.owner_name||'')}</span>`)}${cell(badge(p.status))}${cell(`${progress}% · ${done}/${tasks.length} tasks`)}${moneyCell(p.budget)}</tr>`;});}
 async function overview(){await renderExecutiveOverview();}
 async function projects(){
   const [ps,ts]=await Promise.all([api('/projects'),api('/tasks')]);state.projects=ps;
@@ -139,13 +204,15 @@ async function sourceMessage(id){const m=await api('/messages/'+id);state.conver
 async function customers(){const rows=await api('/customers');state.customers=rows;$('#app').innerHTML=heading('Customers','Manage relationships from first contact to customer.',canWrite()?button('＋ Add customer','new-customer','',true):'')+(rows.length?table(['NAME','COMPANY','EMAIL','PHONE','STAGE'],rows.map(r=>`<tr>${cell(escape(r.name)+`<span class="subtext">${button('Discuss record','record-chat','customer:'+r.id)}</span>`)}${cell(escape(r.company||'—'))}${cell(escape(r.email||'—'))}${cell(escape(r.phone||'—'))}${cell(canWrite()?`<select class="select-small" data-change="customer-stage" data-id="${r.id}">${['lead','qualified','customer','inactive'].map(s=>`<option ${s===r.stage?'selected':''}>${s}</option>`).join('')}</select>`:badge(r.stage))}</tr>`)):empty('Build your customer directory','Keep contacts and relationship stages in one shared place.','new-customer'))+footer();}
 function newCustomer(){modal('Add a customer',`<div class="form-grid">${field('name','Contact or customer name','text','',{maxlength:160,full:true})}${field('company','Company','text','',{required:false,maxlength:160})}${field('email','Email','email','',{required:false,maxlength:254})}${field('phone','Phone','tel','',{required:false,maxlength:80})}${select('stage','Relationship stage',['lead','qualified','customer','inactive'].map(s=>[s,s]))}${area('notes','Notes')}</div>`,'customer','Add customer');}
 async function operations(){
-  const tab=state.tab||'Products';state.tab=tab;const [products,suppliers]=await Promise.all([api('/products'),api('/suppliers')]);state.products=products;state.suppliers=suppliers;
+  const request=beginTabRender('Operations','Products'),{tab}=request;
+  const [products,suppliers]=await Promise.all([api('/products'),api('/suppliers')]);if(!request.current())return;
   const tabs=`<div class="module-tabs">${['Products','Suppliers','Purchase orders'].map(t=>`<button class="${tab===t?'selected':''}" data-action="tab" data-id="${t}">${t}</button>`).join('')}</div>`;
   let content;
-  if(tab==='Products')content=products.length?table(['PRODUCT','SKU','UNIT PRICE','ON HAND','ACTIONS'],products.map(p=>`<tr>${cell(escape(p.name))}${cell(escape(p.sku))}${cell(currency(p.unit_price))}${cell(`${p.stock} ${escape(p.unit)}`)}${cell(isRole('admin','manager')?button('Adjust stock','stock',p.id):'—')}</tr>`)):empty('Your product and inventory catalog','Create products, then record stock movements with a reason.','new-product');
-  else if(tab==='Suppliers')content=suppliers.length?table(['SUPPLIER','EMAIL','NOTES'],suppliers.map(s=>`<tr>${cell(escape(s.name)+`<span class="subtext">${button('Discuss record','record-chat','supplier:'+s.id)}</span>`)}${cell(escape(s.email||'—'))}${cell(escape(s.notes))}</tr>`)):empty('Connect your supplier directory','Suppliers become the counterparties on approved purchase orders.',isRole('admin','manager','finance')?'new-supplier':'');
-  else if(isRole('admin','manager','finance')){const orders=await api('/purchase-orders');state.purchaseOrders=orders;content=orders.length?table(['ORDER','SUPPLIER','ITEM','TOTAL','STATUS'],orders.map(o=>`<tr>${cell(o.id.slice(0,8).toUpperCase())}${cell(escape(o.supplier_name))}${cell(`${o.quantity} × ${escape(o.item)}`)}${cell(currency(o.total))}${cell(badge(o.status))}</tr>`)):empty('No purchase orders yet','An approved, priced requisition and a supplier are required before an order can be issued.');}
+  if(tab==='Products')content=products.length?table(['PRODUCT','SKU','UNIT PRICE','ON HAND','ACTIONS'],products.map(p=>`<tr>${cell(escape(p.name))}${cell(escape(p.sku))}${moneyCell(p.unit_price)}${cell(`${p.stock} ${escape(p.unit)}`)}${cell(isRole('admin','manager')?button('Adjust stock','stock',p.id):'—')}</tr>`),{resource:'products',records:products}):empty('Your product and inventory catalog','Create products, then record stock movements with a reason.','new-product');
+  else if(tab==='Suppliers')content=suppliers.length?table(['SUPPLIER','EMAIL','NOTES'],suppliers.map(s=>`<tr>${cell(escape(s.name)+`<span class="subtext">${button('Discuss record','record-chat','supplier:'+s.id)}</span>`)}${cell(escape(s.email||'—'))}${cell(escape(s.notes))}</tr>`),{resource:'suppliers',records:suppliers}):empty('Connect your supplier directory','Suppliers become the counterparties on approved purchase orders.',isRole('admin','manager','finance')?'new-supplier':'');
+  else if(isRole('admin','manager','finance')){const orders=await api('/purchase-orders');if(!request.current())return;state.purchaseOrders=orders;content=orders.length?table(['ORDER','SUPPLIER','ITEM','TOTAL','STATUS'],orders.map(o=>`<tr>${cell(o.id.slice(0,8).toUpperCase())}${cell(escape(o.supplier_name))}${cell(`${o.quantity} × ${escape(o.item)}`)}${moneyCell(o.total)}${cell(badge(o.status))}</tr>`),{resource:'purchase-orders',records:orders}):empty('No purchase orders yet','An approved, priced requisition and a supplier are required before an order can be issued.');}
   else content=empty('Restricted to procurement and finance','Your role cannot access purchase orders.');
+  if(!request.current())return;state.products=products;state.suppliers=suppliers;
   $('#app').innerHTML=heading('Operations','Products, inventory and suppliers in one place.',tab==='Products'&&isRole('admin','manager')?button('＋ Add product','new-product','',true):tab==='Suppliers'&&isRole('admin','manager','finance')?button('＋ Add supplier','new-supplier','',true):'')+tabs+content+footer();
 }
 function newProduct(){modal('Add a product',`<div class="form-grid">${field('name','Product name','text','',{full:true,maxlength:160})}${field('sku','Unique SKU','text','',{maxlength:80})}${field('unit','Unit','text','each',{maxlength:40})}${field('unit_price',`Unit price (${state.me.organization.currency})`,'number','0',{min:0,step:'0.01'})}</div><p class="hint">Opening stock starts at zero. Record a stock adjustment after creation.</p>`,'product','Create product');}
@@ -153,7 +220,7 @@ function newSupplier(){modal('Add a supplier',`<div class="form-grid">${field('n
 function stock(id){const p=state.products.find(p=>p.id===id);state.stockProduct=id;modal('Record stock movement',`<p class="hint">${escape(p.name)} · Currently ${p.stock} ${escape(p.unit)}</p><div class="form-grid">${field('quantity','Quantity change (negative for stock out)','number','1',{step:'1'})}${field('reason','Reason','text','',{maxlength:500})}</div>`,'stock','Save movement');}
 async function procurement(){
   const rows=await api('/requisitions');state.requisitions=rows;
-  $('#app').innerHTML=heading('Procurement','From a reviewed request to an authorized purchase.',canWrite()?button('＋ New requisition','new-req','',true):'')+`<div class="notice">Draft → Submit → Independent review → Purchase order. Requesters cannot approve their own requisitions. Purchase orders are recorded here; Nexus does not send orders or payments to suppliers.</div>`+(rows.length?table(['REQUEST','REQUESTER','PROJECT','ESTIMATED TOTAL','STATUS','ACTION'],rows.map(r=>`<tr>${cell(escape(r.item)+`<span class="subtext">${r.quantity} units</span>`)}${cell(escape(r.requester_name))}${cell(escape(r.project_name||'Workspace'))}${cell(currency(r.quantity*r.unit_price))}${cell(badge(r.status))}${cell(button('Open','req-detail',r.id))}</tr>`)):empty('Create a purchase request','Draft a requisition here or extract one from a project conversation.','new-req'))+footer();
+  $('#app').innerHTML=heading('Procurement','From a reviewed request to an authorized purchase.',canWrite()?button('＋ New requisition','new-req','',true):'')+`<div class="notice">Draft → Submit → Independent review → Purchase order. Requesters cannot approve their own requisitions. Purchase orders are recorded here; Nexus does not send orders or payments to suppliers.</div>`+(rows.length?table(['REQUEST','REQUESTER','PROJECT','ESTIMATED TOTAL','STATUS','ACTION'],rows.map(r=>`<tr>${cell(escape(r.item)+`<span class="subtext">${r.quantity} units</span>`)}${cell(escape(r.requester_name))}${cell(escape(r.project_name||'Workspace'))}${moneyCell(r.quantity*r.unit_price)}${cell(badge(r.status))}${cell(button('Open','req-detail',r.id))}</tr>`)):empty('Create a purchase request','Draft a requisition here or extract one from a project conversation.','new-req'))+footer();
 }
 function reqForm(r={}){return `<div class="form-grid">${field('item','Requested item','text',r.item||'',{maxlength:200,full:true})}${field('quantity','Quantity','number',r.quantity||1,{min:1,step:'1'})}${field('unit_price',`Estimated unit price (${state.me.organization.currency})`,'number',(r.unit_price||0)/100,{min:0,step:'0.01'})}${r.id?'':select('project_id','Project',projectOptions(),r.project_id||'')}${area('notes','Notes',r.notes||'')}</div>`;}
 function newReq(draft=null){state.reqSource=draft;state.editReq=null;modal('Draft purchase requisition',`${draft?'<div class="notice">Fields extracted using a text rule. Review the item, quantity and price before saving. This does not issue a purchase order.</div>':''}${reqForm(draft||{})}`,'requisition','Save draft');}
@@ -169,12 +236,13 @@ async function reqDetail(id){
 async function reviewReq(id,decision){state.review={id,decision};modal(decision==='approved'?'Approve requisition':'Reject requisition',`${actorContext()}<p class="hint">Your decision and identity will be recorded in the audit log. If this request changed, you will see a conflict and the current state will refresh.</p><div class="form-grid">${area('comment',decision==='rejected'?'Reason (required)':'Review comment','',decision==='rejected')}</div>`,'review',decision==='approved'?'Approve request':'Reject request');}
 async function orderForm(id){const suppliers=await api('/suppliers');if(!suppliers.length)throw new Error('Create a supplier in Operations before issuing an order.');state.orderReq=id;modal('Issue purchase order',`${actorContext()}<div class="notice">This records an issued order for the approved requisition. It does not contact the supplier or transfer funds. If the request changed, you will see a conflict and the current state will refresh.</div><div class="form-grid">${select('supplier_id','Supplier',suppliers.map(s=>[s.id,s.name]))}</div>`,'order','Issue order');}
 async function finance(){
-  const invoices=await api('/invoices');state.invoices=invoices;const ledger=await api('/ledger');state.ledger=ledger;
-  const tab=state.tab||'Invoices';state.tab=tab;
+  const request=beginTabRender('Finance','Invoices'),{tab}=request;
+  const [invoices,ledger]=await Promise.all([api('/invoices'),api('/ledger')]);if(!request.current())return;
+  state.invoices=invoices;state.ledger=ledger;
   const tabs=`<div class="module-tabs">${['Invoices','General ledger'].map(t=>`<button class="${tab===t?'selected':''}" data-action="tab" data-id="${t}">${t}</button>`).join('')}</div>`;
   let content;
-  if(tab==='Invoices')content=invoices.length?table(['INVOICE','CUSTOMER','AMOUNT','DUE','STATUS','ACTION'],invoices.map(i=>`<tr>${cell(escape(i.number)+`<span class="subtext">${button('Discuss invoice','record-chat','invoice:'+i.id)}</span>`)}${cell(escape(i.customer_name))}${cell(currency(i.total))}${cell(escape(i.due_date||'—'))}${cell(badge(i.status))}${cell(`<div class="row-actions">${i.status==='draft'?button('Issue','invoice-issue',i.id):i.status==='issued'?button('Record payment','invoice-payment',i.id)+button('Void','invoice-void',i.id):'—'}</div>`)}</tr>`)):empty('Create your first invoice','Drafts do not affect the ledger. Issuing an invoice posts receivables and revenue.','new-invoice');
-  else content=`<div class="accounts">${['1000 Cash','1100 Accounts receivable','4000 Revenue'].map(a=>{const b=ledger.balances.find(b=>b.account===a);const v=b?(a==='4000 Revenue'?-b.balance:b.balance):0;return `<div class="card metric"><label>${a}</label><strong>${currency(v)}</strong><small>${a==='4000 Revenue'?'Credit balance':'Debit balance'}</small></div>`;}).join('')}</div>`+(ledger.lines.length?table(['POSTED','REFERENCE','ACCOUNT','DEBIT','CREDIT'],ledger.lines.map(l=>`<tr>${cell(dt(l.created_at))}${cell(escape(l.description))}${cell(escape(l.account))}${cell(l.debit?currency(l.debit):'—')}${cell(l.credit?currency(l.credit):'—')}</tr>`)):empty('The ledger has no postings','Issue an invoice to create its first balanced journal entry.'));
+  if(tab==='Invoices')content=invoices.length?table(['INVOICE','CUSTOMER','AMOUNT','DUE','STATUS','ACTION'],invoices.map(i=>`<tr>${cell(escape(i.number)+`<span class="subtext">${button('Discuss invoice','record-chat','invoice:'+i.id)}</span>`)}${cell(escape(i.customer_name))}${moneyCell(i.total)}${cell(escape(i.due_date||'—'))}${cell(badge(i.status))}${cell(`<div class="row-actions">${i.status==='draft'?button('Issue','invoice-issue',i.id):i.status==='issued'?button('Record payment','invoice-payment',i.id)+button('Void','invoice-void',i.id):'—'}</div>`)}</tr>`),{resource:'invoices',records:invoices}):empty('Create your first invoice','Drafts do not affect the ledger. Issuing an invoice posts receivables and revenue.','new-invoice');
+  else content=`<div class="accounts">${['1000 Cash','1100 Accounts receivable','4000 Revenue'].map(a=>{const b=ledger.balances.find(b=>b.account===a);const v=b?(a==='4000 Revenue'?-b.balance:b.balance):0;return `<div class="card metric"><label>${a}</label><strong>${currency(v)}</strong><small>${a==='4000 Revenue'?'Credit balance':'Debit balance'}</small></div>`;}).join('')}</div>`+(ledger.lines.length?table(['POSTED','REFERENCE','ACCOUNT','DEBIT','CREDIT'],ledger.lines.map(l=>`<tr>${cell(dt(l.created_at))}${cell(escape(l.description))}${cell(escape(l.account))}${cell(l.debit?currency(l.debit):'—',l.debit)}${cell(l.credit?currency(l.credit):'—',l.credit)}</tr>`),{resource:'ledger',records:ledger.lines}):empty('The ledger has no postings','Issue an invoice to create its first balanced journal entry.'));
   $('#app').innerHTML=heading('Finance','Invoices and immutable, balanced accounting entries.',tab==='Invoices'?button('＋ Draft invoice','new-invoice','',true):button('Export journal','export-ledger'))+`<div class="notice">Single-currency, tax-exclusive invoicing. Payments are manual records of money received; no bank transfer is initiated. Tax, payroll, statutory reporting and bank reconciliation are outside this release.</div>`+tabs+content+footer();
 }
 async function newInvoice(){const cs=await api('/customers');if(!cs.length)throw new Error('Add a customer before creating an invoice.');modal('Draft invoice',`<div class="form-grid">${field('number','Unique invoice number','text','INV-'+new Date().getFullYear()+'-',{maxlength:80})}${select('customer_id','Customer',cs.map(c=>[c.id,c.name]))}${field('total',`Total (${state.me.organization.currency}, excluding tax)`,'number','',{min:'0.01',step:'0.01'})}${field('due_date','Due date','date','',{required:false})}${area('description','Description','',true)}</div>`,'invoice','Save invoice draft');}
@@ -216,17 +284,19 @@ async function settings(){
 }
 
 async function updateNotifications(){if(!state.me)return;const ns=await api('/notifications');state.notifications=ns;const n=ns.filter(n=>!n.read_at).length;$('#notificationCount').className=n?'notification-dot':'';$('#notificationCount').textContent=n||'';}
-async function assets(){const rows=await api('/assets');state.assets=rows;$('#app').innerHTML=heading('Assets','Track ownership, assignment and condition.',isRole('admin','manager')?button('＋ Register asset','new-asset','',true):'')+(rows.length?table(['ASSET','TAG','CATEGORY','ASSIGNEE','PROJECT','VALUE','STATUS'],rows.map(a=>`<tr>${cell(escape(a.name)+`<span class="subtext">${button('Discuss asset','record-chat','asset:'+a.id)}</span>`)}${cell(escape(a.tag))}${cell(escape(a.category))}${cell(escape(a.assignee_name||'Unassigned'))}${cell(escape(a.project_name||'Workspace'))}${cell(currency(a.purchase_value))}${cell(isRole('admin','manager')?`<select class="select-small" data-change="asset-status" data-id="${a.id}">${['available','assigned','maintenance','retired'].map(s=>`<option ${s===a.status?'selected':''}>${s}</option>`).join('')}</select>`:badge(a.status))}</tr>`)):empty('Register your business assets','Keep equipment, vehicles and devices linked to people and projects.',isRole('admin','manager')?'new-asset':''))+footer();}
+async function assets(){const rows=await api('/assets');state.assets=rows;$('#app').innerHTML=heading('Assets','Track ownership, assignment and condition.',isRole('admin','manager')?button('＋ Register asset','new-asset','',true):'')+(rows.length?table(['ASSET','TAG','CATEGORY','ASSIGNEE','PROJECT','VALUE','STATUS'],rows.map(a=>`<tr>${cell(escape(a.name)+`<span class="subtext">${button('Discuss asset','record-chat','asset:'+a.id)}</span>`)}${cell(escape(a.tag))}${cell(escape(a.category))}${cell(escape(a.assignee_name||'Unassigned'))}${cell(escape(a.project_name||'Workspace'))}${moneyCell(a.purchase_value)}${cell(isRole('admin','manager')?`<select class="select-small" data-change="asset-status" data-id="${a.id}">${['available','assigned','maintenance','retired'].map(s=>`<option ${s===a.status?'selected':''}>${s}</option>`).join('')}</select>`:badge(a.status))}</tr>`)):empty('Register your business assets','Keep equipment, vehicles and devices linked to people and projects.',isRole('admin','manager')?'new-asset':''))+footer();}
 function newAsset(){modal('Register an asset',`<div class="form-grid">${field('name','Asset name','text','',{full:true,maxlength:160})}${field('tag','Unique asset tag','text','',{maxlength:80})}${field('category','Category','text','',{maxlength:80})}${select('assignee_id','Assignee',[['','Unassigned'],...peopleOptions()])}${select('project_id','Project',projectOptions())}${field('purchase_value',`Purchase value (${state.me.organization.currency})`,'number','0',{min:0,step:'0.01'})}${area('notes','Notes')}</div>`,'asset','Register asset');}
-async function contracts(){const rows=await api('/contracts');state.contracts=rows;$('#app').innerHTML=heading('Contracts','Track business commitments and their dates.',button('＋ Add contract','new-contract','',true))+(rows.length?table(['CONTRACT','COUNTERPARTY','TYPE','VALUE','END DATE','STATUS'],rows.map(c=>`<tr>${cell(escape(c.title)+`<span class="subtext">${button('Discuss contract','record-chat','contract:'+c.id)}</span>`)}${cell(escape(c.counterparty))}${cell(escape(c.kind))}${cell(currency(c.value))}${cell(escape(c.ends_on||'Open-ended'))}${cell(`<select class="select-small" data-change="contract-status" data-id="${c.id}">${['draft','active','closed'].map(s=>`<option ${s===c.status?'selected':''}>${s}</option>`).join('')}</select>`)}</tr>`)):empty('Keep your commitments visible','Record contract metadata and terms. Status changes track internal review; Nexus does not sign or accept agreements.','new-contract'))+footer();}
+async function contracts(){const rows=await api('/contracts');state.contracts=rows;$('#app').innerHTML=heading('Contracts','Track business commitments and their dates.',button('＋ Add contract','new-contract','',true))+(rows.length?table(['CONTRACT','COUNTERPARTY','TYPE','VALUE','END DATE','STATUS'],rows.map(c=>`<tr>${cell(escape(c.title)+`<span class="subtext">${button('Discuss contract','record-chat','contract:'+c.id)}</span>`)}${cell(escape(c.counterparty))}${cell(escape(c.kind))}${moneyCell(c.value)}${cell(escape(c.ends_on||'Open-ended'))}${cell(`<select class="select-small" data-change="contract-status" data-id="${c.id}">${['draft','active','closed'].map(s=>`<option ${s===c.status?'selected':''}>${s}</option>`).join('')}</select>`)}</tr>`)):empty('Keep your commitments visible','Record contract metadata and terms. Status changes track internal review; Nexus does not sign or accept agreements.','new-contract'))+footer();}
 function newContract(){modal('Record a contract',`<div class="form-grid">${field('title','Contract title','text','',{full:true,maxlength:200})}${field('counterparty','Counterparty','text','',{maxlength:200})}${select('kind','Contract type',['customer','supplier','employment','other'].map(s=>[s,s]))}${field('value',`Value (${state.me.organization.currency})`,'number','0',{min:0,step:'0.01'})}${select('project_id','Project',projectOptions())}${field('starts_on','Start date','date')}${field('ends_on','End date','date','',{required:false})}${area('notes','Terms / notes')}</div><p class="hint">This records contract metadata. It does not execute an agreement or provide electronic signatures.</p>`,'contract','Save contract');}
 async function industry(){
-  state.packages=await api('/packages');const id=state.tab||'';const p=state.packages.find(p=>p.id===id);
+  const request=beginTabRender('Industry apps'),id=request.tab;
+  const packages=await api('/packages');if(!request.current())return;const p=packages.find(p=>p.id===id);
   let content;
   if(p?.enabled){
-    const rows=await api(`/packages/${p.id}/records`);state.packageRecords=rows;
-    content=`<div class="flex spacer-top"><h2 class="grow inline-title">${escape(p.name)}</h2>${canWrite()?button('＋ Add '+escape(p.record_name),'new-extension',p.id,true):''}</div><p class="hint">${escape(p.description)}</p>`+(rows.length?table(['PROJECT',...p.fields.map(f=>escape(f.label).toUpperCase()),'AUTHOR'],rows.map(r=>`<tr>${cell(escape(r.project_name))}${p.fields.map(f=>cell(f.type==='money'?currency(r.payload[f.key]):escape(r.payload[f.key]??''))).join('')}${cell(escape(r.author_name))}</tr>`)):empty('No '+p.record_name.toLowerCase()+'s yet','Create an entry against a project you may access.','new-extension-record'));
-  }else content=`<div class="record-grid">${state.packages.map(p=>`<article class="card record-card"><span class="avatar purple">⊞</span><h3>${escape(p.name)}</h3><p>${escape(p.description)}</p><span class="hint">Extension contract v${p.contract_version} · ${p.enabled?'Active':'Available'}</span><div class="actions">${p.enabled?button('Open records','tab',p.id):isRole('admin')?button('Activate package','activate-package',p.id,true):'<span class="hint">Ask an administrator to activate.</span>'}</div></article>`).join('')}</div>`;
+    const rows=await api(`/packages/${p.id}/records`);if(!request.current())return;state.packageRecords=rows;
+    content=`<div class="flex spacer-top"><h2 class="grow inline-title">${escape(p.name)}</h2>${canWrite()?button('＋ Add '+escape(p.record_name),'new-extension',p.id,true):''}</div><p class="hint">${escape(p.description)}</p>`+(rows.length?table(['PROJECT',...p.fields.map(f=>escape(f.label).toUpperCase()),'AUTHOR'],rows.map(r=>`<tr>${cell(escape(r.project_name))}${p.fields.map(f=>f.type==='money'?moneyCell(r.payload[f.key]):cell(escape(r.payload[f.key]??''))).join('')}${cell(escape(r.author_name))}</tr>`),{resource:'extension',package:id,records:rows}):empty('No '+p.record_name.toLowerCase()+'s yet','Create an entry against a project you may access.','new-extension-record'));
+  }else content=`<div class="record-grid">${packages.map(p=>`<article class="card record-card"><span class="avatar purple">⊞</span><h3>${escape(p.name)}</h3><p>${escape(p.description)}</p><span class="hint">Extension contract v${p.contract_version} · ${p.enabled?'Active':'Available'}</span><div class="actions">${p.enabled?button('Open records','tab',p.id):isRole('admin')?button('Activate package','activate-package',p.id,true):'<span class="hint">Ask an administrator to activate.</span>'}</div></article>`).join('')}</div>`;
+  state.packages=packages;
   $('#app').innerHTML=heading('Industry apps','Isolated applications built on your organization’s universal core.',p?button('All packages','tab',''):'' )+`<div class="notice">Available packages add project costing and time recording. Regulated clinical, banking, insurance and other specialist processes are not supplied or represented as compliant by these packages.</div>`+content+footer();
 }
 function newExtension(id){const p=state.packages.find(p=>p.id===id);if(!state.projects.length)throw new Error('Create a project before recording an industry entry.');state.activePackage=p;modal('Add '+p.record_name.toLowerCase(),`<div class="form-grid">${select('project_id','Project',state.projects.map(p=>[p.id,p.name]))}${p.fields.map(f=>f.type==='enum'?select(f.key,f.label,f.options.map(o=>[o,o])):field(f.key,f.label,f.type==='money'||f.type==='integer'?'number':f.type==='date'?'date':'text','',{required:f.required!==false,min:f.type==='integer'?1:f.type==='money'?0:undefined,step:f.type==='money'?'0.01':f.type==='integer'?'1':undefined})).join('')}</div>`,'extension','Save entry');}
@@ -328,11 +398,14 @@ document.addEventListener('click',async event=>{
 
 document.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-form]');if(!form)return;event.preventDefault();
+  if(form.dataset.submitting==='true')return;
   const d=Object.fromEntries(new FormData(form)),kind=form.dataset.form,submit=form.querySelector('button[type=submit]');
-  const fp=JSON.stringify(d);
-  if(form.dataset.lastIdemFp && form.dataset.lastIdemFp!==fp) form.dataset.idemKey=newIdemKey();
+  if(kind==='message')d.parent_id=state.reply?.id||null;
+  const fp=JSON.stringify(kind==='message'?{...d,conversation_id:state.conversation.id}:d);
+  if(!form.dataset.idemKey||(form.dataset.lastIdemFp&&form.dataset.lastIdemFp!==fp))form.dataset.idemKey=newIdemKey();
   form.dataset.lastIdemFp=fp;
   const iopts=form.dataset.idemKey?{idempotencyKey:form.dataset.idemKey}:{};
+  form.dataset.submitting='true';
   if(submit)submit.disabled=true;const error=form.querySelector('.form-error');if(error)error.textContent='';
   try{
     if(kind==='auth'){const result=await api('/auth/'+form.dataset.mode,'POST',d,iopts);state.csrf=result.csrf;await enter();return;}
@@ -346,7 +419,10 @@ document.addEventListener('submit',async event=>{
     if(kind==='conversation'){d.members=d.kind==='direct'?[d.member_id]:[];state.conversation=await api('/conversations','POST',d,iopts);closeModal();await connect();return;}
     if(kind==='message'){
       d.parent_id=state.reply?.id||null;const c=state.conversation.id;
-      const m=await api(`/conversations/${c}/messages`,'POST',d,iopts);form.reset();state.reply=null;$('#replyContext').hidden=true;
+      const m=await api(`/conversations/${c}/messages`,'POST',d,iopts);
+      // The send succeeded even if an attachment or the subsequent refresh fails.
+      delete form.dataset.idemKey;delete form.dataset.lastIdemFp;
+      form.reset();state.reply=null;$('#replyContext').hidden=true;
       const file=$('#messageFile').files[0];
       if(file){
         if(file.size>5*1024*1024){toast('Message saved. Attachment exceeds 5 MB and was not uploaded.');}
@@ -383,7 +459,7 @@ document.addEventListener('submit',async event=>{
       else if(error&&form.isConnected)error.textContent=msg;
     } else if(error&&form.isConnected)error.textContent=msg; else toast(msg);
   }
-  finally{if(submit)submit.disabled=false;}
+  finally{delete form.dataset.submitting;if(submit)submit.disabled=false;}
 });
 document.addEventListener('change',async e=>{
   const el=e.target;if(!el.dataset.change)return;const action=el.dataset.change,id=el.dataset.id;
@@ -399,9 +475,10 @@ document.addEventListener('change',async e=>{
 });
 document.addEventListener('input',e=>{if(e.target.id==='chatSearch'){clearTimeout(state.searchTimer);state.searchTimer=setTimeout(()=>loadMessages().catch(e=>toast(e.message)),350);}});
 document.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229)return;
   if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();$('#globalSearch')?.focus();}
   if(e.target.id==='globalSearch'&&e.key==='Enter'&&e.target.value.trim())searchWorkspace(e.target.value.trim()).catch(e=>toast(e.message));
-  if(e.target.id==='messageBody'&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();e.target.form.requestSubmit();}
+  if(e.target.id==='messageBody'&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!e.repeat&&e.target.form.dataset.submitting!=='true')e.target.form.requestSubmit();}
 });
 $('#modal').addEventListener('cancel',e=>{if(state.uploading)e.preventDefault();});
 $('#modal').addEventListener('click',e=>{if(e.target===$('#modal')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeModal();}});

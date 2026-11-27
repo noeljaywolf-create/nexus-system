@@ -360,7 +360,9 @@ class PostgresConnection:
         if re.match(r'^\s*BEGIN\b', normalized, flags=re.I) and self._in_transaction():
             cur = self._conn.cursor()
             return _CompatCursor(cur, True)
-        cur = self._conn.execute(normalized, params)
+        # psycopg2 has no connection.execute(); both drivers support cursors.
+        cur = self._conn.cursor()
+        cur.execute(normalized, params)
         return _CompatCursor(cur, True)
 
     def executemany(self, sql, params_seq):

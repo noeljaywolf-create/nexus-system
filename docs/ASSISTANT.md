@@ -39,6 +39,14 @@ Administrators may configure `NEXUS_AI_ENDPOINT`, `NEXUS_AI_MODEL`, and
 does not enable automatic external requests: users must select External provider.
 The selector discloses the destination and model before submitting.
 
+Local and external configuration are validated independently. Malformed URLs,
+invalid ports, embedded credentials, query strings, fragments, insecure remote
+URLs and non-loopback local destinations mark only that provider unconfigured.
+Invalid settings and API keys are omitted from public status; errors do not echo
+them. Offline remains available even when either or both optional providers are
+invalid. A selected unavailable provider rejects the request without network
+access or fallback. Status validates configuration, not model-server reachability.
+
 ## Data and safety boundary
 
 All modes use the current org-bound session and conversation authorization.

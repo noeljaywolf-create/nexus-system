@@ -92,7 +92,12 @@ class Client:
         if headers: hs.update(headers)
         body=json.dumps(data or {}) if method!='GET' else None
         conn.request(method,'/api'+path,body,hs)
-        response=conn.getresponse();payload=response.read();content_type=response.getheader('Content-Type','')
+        response=conn.getresponse()
+        content_type=response.getheader('Content-Type','')
+        try:
+            payload=response.read()
+        except http.client.IncompleteRead as exc:
+            payload=exc.partial
         if response.getheader('Set-Cookie'): self.cookie=response.getheader('Set-Cookie').split(';')[0]
         result=json.loads(payload) if 'json' in content_type else payload
         if isinstance(result,dict) and result.get('csrf'): self.csrf=result['csrf']
@@ -371,9 +376,16 @@ class SystemTests(unittest.TestCase):
     def test_audit_and_ledger_are_append_only(self):
         inv=self.invoice();self.admin.ok('/invoices/'+inv['id']+'/issue','POST')
         with server.connect_db() as db:
-            with self.assertRaises(DB_ERRORS):db.execute('UPDATE ledger_lines SET debit=1')
-            with self.assertRaises(DB_ERRORS):db.execute('DELETE FROM ledger_entries')
-            with self.assertRaises(DB_ERRORS):db.execute("UPDATE audit_log SET action='hidden'")
+            if getattr(db,'is_postgres',False):
+                from migrate_sqlite_to_postgres import immutability_checks
+                checks,issues=immutability_checks(db)
+                self.assertFalse(issues,issues)
+                for table in ('ledger_lines','ledger_entries','audit_log'):
+                    self.assertTrue(checks[table]['ok'])
+            else:
+                with self.assertRaises(DB_ERRORS):db.execute('UPDATE ledger_lines SET debit=1')
+                with self.assertRaises(DB_ERRORS):db.execute('DELETE FROM ledger_entries')
+                with self.assertRaises(DB_ERRORS):db.execute("UPDATE audit_log SET action='hidden'")
         rows=self.admin.ok('/audit');self.assertTrue(any(a['action']=='issue' and a['record_id']==inv['id'] for a in rows))
 
     def test_last_admin_and_existing_session_role_change(self):
@@ -687,6 +699,92 @@ class SystemTests(unittest.TestCase):
         vk='idem-void-'+uuid.uuid4().hex
         s,v1=self.admin.call('/invoices/'+inv2['id']+'/void','POST',{},{'Idempotency-Key':vk}); self.assertEqual(s,200)
         s2,v2=self.admin.call('/invoices/'+inv2['id']+'/void','POST',{},{'Idempotency-Key':vk}); self.assertEqual(s2,200); self.assertEqual(v1['status'],v2['status'])
+
+    def replay_actor(self,role='member'):
+        email='replay-'+uuid.uuid4().hex+'@alpha.test'
+        invitation=self.admin.ok('/invitations','POST',{'email':email,'role':role})
+        client=Client(self.port)
+        client.ok('/auth/join','POST',{'email':email,'name':'Replay Actor','password':self.password,'token':invitation['token']})
+        return client,client.ok('/me')['user']['user_id']
+
+    def test_replay_rechecks_finance_role(self):
+        actor,user_id=self.replay_actor('finance')
+        customer=self.admin.ok('/customers','POST',{'name':'Replay customer'})
+        data={'number':uuid.uuid4().hex,'customer_id':customer['id'],'description':'Protected finance result','total':'10.00'}
+        headers={'Idempotency-Key':uuid.uuid4().hex}
+        status,invoice=actor.call('/invoices','POST',data,headers);self.assertEqual(status,200)
+        self.assertEqual(actor.call('/invoices','POST',data,headers),(200,invoice))
+        self.admin.ok('/people/'+user_id,'PATCH',{'role':'viewer'})
+        self.assertEqual(actor.call('/invoices','POST',data,headers)[0],403)
+        self.assertEqual(actor.call('/invoices','POST',data)[0],403)
+        self.assertEqual(len([r for r in self.admin.ok('/invoices') if r['id']==invoice['id']]),1)
+
+    def test_replay_rechecks_private_project(self):
+        actor,user_id=self.replay_actor()
+        project=self.project(private=True)
+        self.admin.ok('/projects/'+project['id']+'/members','POST',{'user_id':user_id})
+        data={'title':'Protected task','assignee_id':user_id,'project_id':project['id']}
+        headers={'Idempotency-Key':uuid.uuid4().hex}
+        status,task=actor.call('/tasks','POST',data,headers);self.assertEqual(status,200)
+        edit_headers={'Idempotency-Key':uuid.uuid4().hex};edit_path='/tasks/'+task['id']
+        self.assertEqual(actor.call(edit_path,'PATCH',{'status':'doing'},edit_headers)[0],200)
+        self.admin.ok('/projects/'+project['id']+'/members','POST',{'user_id':user_id,'remove':True})
+        self.assertEqual(actor.call('/tasks','POST',data,headers)[0],404)
+        self.assertEqual(actor.call(edit_path,'PATCH',{'status':'doing'},edit_headers)[0],404)
+        self.assertFalse(any(r['id']==task['id'] for r in actor.ok('/tasks')))
+
+    def test_replay_rechecks_derived_private_source(self):
+        actor,user_id=self.replay_actor()
+        direct=self.admin.ok('/conversations','POST',{'kind':'direct','name':'Private source','members':[user_id]})
+        source=self.admin.ok('/conversations/'+direct['id']+'/messages','POST',{'body':'Private requirement'})
+        req=actor.ok('/requisitions','POST',{'item':'Secret source','quantity':1,'source_message_id':source['id']})
+        context=actor.ok('/record-conversations','POST',{'record_kind':'requisition','record_id':req['id']})
+        derived=actor.ok('/conversations/'+context['id']+'/messages','POST',{'body':'Follow up privately'})
+        data={'title':'Derived task','assignee_id':user_id,'source_message_id':derived['id']}
+        headers={'Idempotency-Key':uuid.uuid4().hex}
+        status,task=actor.call('/tasks','POST',data,headers);self.assertEqual(status,200)
+        # No public DM-removal API exists: revoke in this isolated fixture only.
+        with server.connect_db() as db:
+            db.execute('DELETE FROM conversation_members WHERE conversation_id=? AND user_id=?',(direct['id'],user_id))
+        self.assertEqual(actor.call('/tasks','POST',data,headers)[0],404)
+        self.assertFalse(any(r['id']==task['id'] for r in actor.ok('/tasks')))
+
+    def test_session_routes_reject_idempotency_before_changes(self):
+        actor,_=self.replay_actor()
+        headers={'Idempotency-Key':uuid.uuid4().hex}
+        for path,data in (('/auth/switch',{'org_id':self.org}),('/auth/logout',{}),('/demo-workspace',{})):
+            cookie,csrf=actor.cookie,actor.csrf
+            self.assertEqual(actor.call(path,'POST',data,headers)[0],400)
+            self.assertEqual((actor.cookie,actor.csrf),(cookie,csrf))
+            self.assertEqual(actor.call('/me')[0],200)
+
+    def test_replay_unvalidated_endpoint_fails_closed(self):
+        data={'email':'no-replay-'+uuid.uuid4().hex+'@test.example','role':'member'}
+        headers={'Idempotency-Key':uuid.uuid4().hex}
+        status,invitation=self.admin.call('/invitations','POST',data,headers)
+        self.assertEqual(status,200);self.assertIn('token',invitation)
+        status,replay=self.admin.call('/invitations','POST',data,headers)
+        self.assertEqual(status,409);self.assertNotIn('token',replay)
+
+    def test_concurrent_last_admin_changes(self):
+        for change in ({'role':'member'},{'active':False}):
+            with self.subTest(change=change):
+                a=Client(self.port);email='race-'+uuid.uuid4().hex+'@test.example'
+                a.ok('/auth/register','POST',{'email':email,'name':'Admin A','organization':'Admin race','password':self.password})
+                a_id=a.ok('/me')['user']['user_id']
+                b_email='race-'+uuid.uuid4().hex+'@test.example'
+                invitation=a.ok('/invitations','POST',{'email':b_email,'role':'admin'})
+                b=Client(self.port);b.ok('/auth/join','POST',{'email':b_email,'name':'Admin B','password':self.password,'token':invitation['token']})
+                b_id=b.ok('/me')['user']['user_id']
+                barrier=threading.Barrier(2)
+                def change_self(client,user_id):
+                    barrier.wait(timeout=10)
+                    return client.call('/people/'+user_id,'PATCH',change)[0]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    futures=[pool.submit(change_self,a,a_id),pool.submit(change_self,b,b_id)]
+                    self.assertEqual(sorted(f.result(timeout=30) for f in futures),[200,400])
+                survivor=next(c for c in (a,b) if c.call('/me')[0]==200 and c.ok('/me')['user']['role']=='admin')
+                self.assertEqual(len([p for p in survivor.ok('/people') if p['active'] and p['role']=='admin']),1)
 
     def workflow(self,source='low_stock',action='task',schedule='manual'):
         return self.admin.ok('/workflows','POST',{'name':'Workflow '+uuid.uuid4().hex[:6],'definition':{'source':source,'action':action,'threshold':0,'days':30,'schedule':schedule}})
