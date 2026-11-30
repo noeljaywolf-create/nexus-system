@@ -152,3 +152,50 @@ header{position:sticky;top:0;z-index:12}.global-search input{font-size:11px!impo
   .module-tabs{overflow:auto;flex-wrap:nowrap;padding-bottom:4px}
   .module-tabs button{white-space:nowrap}
 }
+
+
+/* ===== Responsive tables / mobile cards ===== */
+.table-wrap{overflow-x:auto}
+.responsive-table{width:100%;border-collapse:separate;border-spacing:0}
+@media(max-width:760px){
+  .table-wrap{overflow:visible;border-radius:16px}
+  .responsive-table thead{display:none}
+  .responsive-table,.responsive-table tbody,.responsive-table tr,.responsive-table td{display:block;width:100%}
+  .responsive-table tbody{display:grid;gap:12px;padding:12px}
+  .responsive-table tr{background:#fff;border:1px solid #e8ecf3;border-radius:14px;padding:12px 14px;box-shadow:0 1px 2px rgba(16,24,40,.03)}
+  .responsive-table td{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:8px 0;border:0;border-bottom:1px dashed #edf1f6;font-size:12px;line-height:1.45;text-align:right}
+  .responsive-table td:last-child{border-bottom:0;padding-bottom:0}
+  .responsive-table td::before{content:attr(data-label);font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8593a8;text-align:left;flex:0 0 42%;max-width:42%}
+  .responsive-table td[data-label=""]::before{display:none}
+  .responsive-table td[data-label="ACTION"],.responsive-table td[data-label="ACTIONS"]{justify-content:flex-end}
+  .responsive-table td .subtext{display:block;margin-top:4px;font-size:11px;color:#8a96a8}
+  .responsive-table td .btn{min-height:36px;padding:8px 12px;font-size:11px}
+  .responsive-table td select.select-small{max-width:100%;min-height:36px}
+  .responsive-table td .row-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+  .responsive-table td .status{margin-left:auto}
+  .table-wrap.card{padding:0}
+}
+
+/* Mobile modal / detail view */
+@media(max-width:760px){
+  dialog#modal{width:min(100vw - 16px,720px);max-width:none;margin:8px auto;max-height:calc(100vh - 16px);border-radius:18px;padding:18px 16px calc(16px + env(safe-area-inset-bottom,0px))}
+  dialog#modal h2{font-size:22px;line-height:1.2;margin-bottom:12px}
+  dialog#modal h3{font-size:16px;line-height:1.3}
+  dialog#modal .hint,dialog#modal p{font-size:12px;line-height:1.6}
+  dialog#modal .actions{display:flex;flex-direction:column;gap:10px}
+  dialog#modal .actions .btn,dialog#modal .actions button{width:100%;justify-content:center;min-height:44px}
+  dialog#modal .form-grid{grid-template-columns:1fr!important;gap:12px}
+  dialog#modal input,dialog#modal select,dialog#modal textarea{min-height:44px;font-size:16px}
+  dialog#modal textarea{min-height:96px}
+  .review-history{padding:12px;border-radius:12px;background:#f8fafc;border:1px solid #edf1f6;margin:8px 0;font-size:12px;line-height:1.5}
+}
+
+/* Procurement/requisition polish */
+.notice{font-size:12px;line-height:1.6}
+.row-actions{display:flex;gap:8px;flex-wrap:wrap}
+.status{white-space:nowrap}
+@media(max-width:600px){
+  .page-note,.footer{font-size:11px;line-height:1.6}
+  .empty-state{padding:28px 18px}
+  .empty-state h3{font-size:20px}
+}
