@@ -595,6 +595,8 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(sorted(r['unchanged'] for r in results),[False,True]);self.assertEqual(len(self.admin.ok('/documents/'+d['id'])['versions']),2)
 
     def test_demo_workspace_is_isolated_and_seed_is_idempotent(self):
+        if os.getenv('NEXUS_DISABLE_DEMO','0').lower() in ('1','true','yes','on'):
+            self.skipTest('demo workspaces disabled in this environment')
         c=Client(self.port);email='demo-owner-'+uuid.uuid4().hex[:8]+'@alpha.test'
         c.ok('/auth/register','POST',{'name':'Demo Owner','email':email,'password':self.password,'organization':'Real organization'})
         real_org=c.ok('/me')['organization']['id'];customer=c.ok('/customers','POST',{'name':'Real customer'})
@@ -606,6 +608,8 @@ class SystemTests(unittest.TestCase):
             entries=db.execute('SELECT e.id FROM ledger_entries e JOIN ledger_lines l ON e.id=l.entry_id WHERE e.org_id=? GROUP BY e.id HAVING SUM(l.debit)!=SUM(l.credit)',(demo_org,)).fetchall();self.assertEqual(entries,[])
 
     def test_public_demo_creates_no_access_to_existing_workspaces(self):
+        if os.getenv('NEXUS_DISABLE_DEMO','0').lower() in ('1','true','yes','on'):
+            self.skipTest('demo workspaces disabled in this environment')
         c=Client(self.port);c.ok('/auth/demo','POST');me=c.ok('/me');self.assertTrue(me['organization']['is_demo'])
         self.assertEqual(len(c.ok('/workspaces')),1);self.assertNotEqual(me['organization']['id'],self.org)
         self.assertEqual(c.call('/auth/switch','POST',{'org_id':self.org})[0],403)
