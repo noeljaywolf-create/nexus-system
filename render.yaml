@@ -1,4 +1,5 @@
-# Disposable testing only: the free service filesystem is ephemeral.
+﻿# Render blueprint. Free tier is ephemeral (SQLite/files reset on redeploy/restart/sleep).
+# For production persistence, provision managed Postgres and set NEXUS_DATABASE_URL.
 services:
   - type: web
     name: nexus-system
@@ -13,4 +14,10 @@ services:
       - key: NEXUS_SECURE_COOKIE
         value: "1"
       - key: NEXUS_DISABLE_DEMO
+        value: "1"
+      - key: NEXUS_DATABASE_URL
+        sync: false
+      - key: NEXUS_ALLOWED_HOSTS
+        sync: false
+      - key: NEXUS_TRUST_PROXY_HEADERS
         value: "1"
